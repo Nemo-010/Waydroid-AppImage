@@ -17,41 +17,32 @@ _get_sudocmd_waydroid() {
 	fi
 }
 
-_install_polkit_policy_waydroid() (
-	rule_src="$APPDIR"/share/polkit-1/actions/id.waydro.Container.policy
-	rule_dst=/usr/share/polkit-1/actions/id.waydro.Container.policy
+_install_dbus_conf_waydroid() (
+	conf_src="$APPDIR"/share/dbus-1/system.d/id.waydro.Container.conf
+	conf_dst=/etc/dbus-1/system.d/id.waydro.Container.conf
 
-	dbus_src1="$APPDIR"/share/dbus-1/system-services/id.waydro.Container.service
-	dbus_dst1=/usr/share/dbus-1/system-services/id.waydro.Container.service
-
-	dbus_src2="$APPDIR"/share/dbus-1/system.d/id.waydro.Container.conf
-	dbus_dst2=/usr/share/dbus-1/system.d/id.waydro.Container.conf
-
-	if [ ! -f "$rule_dst" ] || [ ! -f "$dbus_dst1" ] || [ ! -f "$dbus_dst2" ]; then
-		zenity --width=555 --question --text "$(cat <<-EOF
-		We need to install a few dbus and polkit files for this application to work
-		Normally we would place them in /usr/local/share, but for some reason it doesn't work
-
-		So we will have to install the following files to /usr/share:
-
-		* $rule_dst
-		* $dbus_dst1
-		* $dbus_dst2
-
-		Be aware this will conflict with your package manager if you try to install waydroid with it!
-		In that case you will have to remove those files manually!
-		EOF
-		)" || return 1
-		_get_sudocmd_waydroid
-		"$sudocmd" /bin/sh -c "
-		  mkdir -p /usr/share/polkit-1/actions
-		  mkdir -p /usr/share/dbus-1/system-services
-		  mkdir -p /usr/share/dbus-1/system.d
-		  cp -v \"$rule_src\"   \"$rule_dst\"
-		  cp -v \"$dbus_src1\"  \"$dbus_dst1\"
-		  cp -v \"$dbus_src2\"  \"$dbus_dst2\"
-		"
+	if cmp -s "$conf_src" "$conf_dst"; then
+		return 0
 	fi
+
+	zenity --width=555 --question --text "$(cat <<-EOF
+	We need to install one dbus policy file for this application to work:
+
+	* $conf_dst
+
+	It allows the waydroid container service to own its name on the system bus.
+	Nothing is written to /usr, and polkit is not needed.
+
+	Be aware this may conflict with your package manager if you install waydroid with it!
+	In that case you will have to remove that file manually!
+	EOF
+	)" || return 1
+	_get_sudocmd_waydroid
+	"$sudocmd" /bin/sh -c "
+	  mkdir -p /etc/dbus-1/system.d
+	  cp -v \"$conf_src\" \"$conf_dst\"
+	  \"$APPDIR\"/bin/python3 -c \"import dbus; dbus.SystemBus().call_blocking('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'ReloadConfig', '', ())\" || :
+	"
 )
 
 _start_12to11() {
@@ -68,47 +59,77 @@ _start_12to11() {
 	esac
 }
 
-# This can report NOTHING when the contaienr is actually running wtf
+# 'waydroid status' only prints the 'Container:' line while a session exists,
+# before that it prints only 'Session: STOPPED', even if the container service is up.
 # https://github.com/pkgforge-dev/Anylinux-AppImages/issues/421#issuecomment-4152351819
-_is_container_running() {
-	waydroid status | grep -Eqi 'Container:.*(RUNNING|FROZEN)' || return 1
+_is_container_service_running() {
+	"$APPDIR"/bin/python3 -c '
+import sys, dbus
+sys.exit(0 if dbus.SystemBus().name_has_owner("id.waydro.Container") else 1)
+' 2>/dev/null
 }
 
 _is_session_running() {
-	waydroid status | grep -qi 'Session:.*(RUNNING|STOPPED)' || return 1
+	case "$(waydroid status 2>/dev/null)" in
+		*Session:[[:space:]]RUNNING*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+_is_container_running() {
+	case "$(waydroid status 2>/dev/null)" in
+		*Container:[[:space:]]RUNNING*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# usage: _wait_for <seconds> <function>
+_wait_for() {
+	_wait_count=0
+	while ! "$2"; do
+		sleep 1
+		_wait_count=$(( _wait_count + 1 ))
+		[ "$_wait_count" -lt "$1" ] || return 1
+	done
 }
 
 _start_waydroid() {
-	if ! _is_container_running; then
+	if ! _is_container_service_running; then
 		_get_sudocmd_waydroid
 		"$sudocmd" "$APPDIR"/bin/python3 "$APPDIR"/bin/waydroid container start &
-	fi
-	# now we need to wait for the container to start
-	count=0
-	while :; do
-		if _is_container_running; then
-			break
-		fi
-		sleep 1
-		count=$(( count + 1 ))
-		if [ "$count" -gt 10 ]; then
-			zenity --error --width=350 --error --text "$(cat <<-EOF
-			waydroid container failed to start!
+		if ! _wait_for 30 _is_container_service_running; then
+			zenity --error --width=350 --text "$(cat <<-EOF
+			The waydroid container service did not start!
 
-			or maybe it did... I have no idea since 'waydroid status' is unreliable
-			and sometimes does not report anything about the container when it is running!
+			Check /var/lib/waydroid/waydroid.log
+			Waydroid also needs a kernel with binder support.
 			EOF
 			)" || :
-			break
+			exit 1
 		fi
-	done
+	fi
 	if ! _is_session_running; then
 		waydroid session start &
-		sleep 1
+	fi
+	# the container only starts, and is only reported, once the session exists
+	if ! _wait_for 60 _is_container_running; then
+		zenity --error --width=350 --text "$(cat <<-EOF
+		The waydroid container did not reach the RUNNING state!
+
+		Check /var/lib/waydroid/waydroid.log
+		EOF
+		)" || :
+		exit 1
 	fi
 }
 
-_install_polkit_policy_waydroid || :
+if [ "$(id -u)" = 0 ]; then
+	>&2 echo "ERROR: Do not run this AppImage as root (sudo/doas)!"
+	>&2 echo "Run it as your normal user, it asks for elevated rights only when needed."
+	exit 1
+fi
+
+_install_dbus_conf_waydroid || :
 _start_12to11
 
 if [ -z "$1" ]; then
@@ -118,7 +139,7 @@ if [ -z "$1" ]; then
 		We need to download and install waydroid images, this will take a while
 		You might want run the application from the terminal to monitor progress
 		EOF
-		)"
+		)" || exit 1
 		"$sudocmd" "$APPDIR"/bin/python3 "$APPDIR"/bin/waydroid init
 	fi
 	_start_waydroid

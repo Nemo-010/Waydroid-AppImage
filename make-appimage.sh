@@ -30,9 +30,10 @@ quick-sharun \
 	/usr/lib/libgbinder.so*   \
 	/usr/lib/libglibutil.so*  \
 	/usr/share/dbus-1         \
-	/usr/share/polkit-1       \
 	/usr/bin/zenity
-find ./AppDir/share/dbus-1 ./AppDir/share/polkit-1 -type f ! -name '*waydro*' -delete
+# only the system bus policy is needed, the dbus activation file points to /usr/bin/waydroid
+# and the polkit action is only used by the remote init, which we never use
+find ./AppDir/share/dbus-1 -type f ! -name 'id.waydro.Container.conf' -delete
 
 # Turn AppDir into AppImage
 # disable FUSE since we run into limitations with actions that require elevated rights
